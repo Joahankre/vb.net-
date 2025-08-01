@@ -1,0 +1,330 @@
+Imports System.IO
+Imports netDxf
+Imports netDxf.Entities
+Imports netDxf.Tables
+
+
+
+Public Class Form1
+
+    Private Sub btnBrowse_Click(sender As Object, e As EventArgs) Handles btnBrowse.Click
+        If FolderBrowserDialog1.ShowDialog() = DialogResult.OK Then
+            txtFolderPath.Text = FolderBrowserDialog1.SelectedPath
+        End If
+    End Sub
+
+    Private Sub btnProcess_Click(sender As Object, e As EventArgs) Handles btnProcess.Click
+        Dim folderPath As String = txtFolderPath.Text.Trim()
+        Dim textLength As Integer
+
+        If String.IsNullOrEmpty(folderPath) OrElse Not Directory.Exists(folderPath) Then
+            MessageBox.Show("Selecione uma pasta válida.")
+            Return
+        End If
+
+        If Not Integer.TryParse(txtTextLength.Text, textLength) OrElse textLength <= 0 Then
+            MessageBox.Show("Digite um tamanho de texto válido (maior que 0).")
+            Return
+        End If
+
+        Dim dxfFiles As String() = Directory.GetFiles(folderPath, "*.dxf")
+        If dxfFiles.Length = 0 Then
+            MessageBox.Show("Nenhum arquivo DXF encontrado na pasta.")
+            Return
+        End If
+
+        lstArquivosDXF.Items.Clear()
+        For Each file In dxfFiles
+            lstArquivosDXF.Items.Add(file)
+        Next
+
+        Dim sucesso As Integer = 0
+        For Each dxfFile As String In dxfFiles
+            Dim nomeArquivo As String = Path.GetFileNameWithoutExtension(dxfFile)
+            Dim textoFormatado As String = nomeArquivo.PadRight(textLength).Substring(0, textLength)
+
+            Try
+                ' Salvar direto no arquivo original
+                InserirTextoEmDxf(dxfFile, dxfFile, textoFormatado, 5.0)
+                sucesso += 1
+
+                ' Atualiza o preview após a modificação
+                ExibirPreviewDxf(dxfFile)
+            Catch ex As Exception
+                MessageBox.Show("Erro ao processar o arquivo: " & dxfFile & vbCrLf & ex.Message)
+            End Try
+        Next
+
+        MessageBox.Show(sucesso & " arquivo(s) processado(s) com sucesso.", "Concluído", MessageBoxButtons.OK, MessageBoxIcon.Information)
+    End Sub
+
+
+    Private Sub InserirTextoEmDxf(caminhoEntrada As String, caminhoSaida As String, texto As String, alturaTexto As Double)
+        Dim doc = DxfDocument.Load(caminhoEntrada)
+
+        Dim pls As New List(Of Polyline2D)
+        For Each pl In doc.Entities.Polylines2D
+            If pl.IsClosed Then pls.Add(pl)
+        Next
+        If pls.Count = 0 Then Throw New Exception("Nenhuma polilinha 2D fechada encontrada.")
+
+        Dim outer As Polyline2D = Nothing
+        Dim maxScore As Double = Double.MinValue
+        Dim bboxMap = New Dictionary(Of Polyline2D, (Double, Double, Double, Double))()
+
+        For Each pl In pls
+            Dim xs = pl.Vertexes.Select(Function(v) v.Position.X)
+            Dim ys = pl.Vertexes.Select(Function(v) v.Position.Y)
+            Dim xmin = xs.Min(), xmax = xs.Max(), ymin = ys.Min(), ymax = ys.Max()
+            bboxMap(pl) = (xmin, xmax, ymin, ymax)
+            Dim score = (xmax - xmin) + (ymax - ymin)
+            If score > maxScore Then
+                maxScore = score
+                outer = pl
+            End If
+        Next
+
+        Dim outerBox = bboxMap(outer)
+        Dim xminOuter = outerBox.Item1
+        Dim xmaxOuter = outerBox.Item2
+        Dim yminOuter = outerBox.Item3
+        Dim ymaxOuter = outerBox.Item4
+        Dim largura = xmaxOuter - xminOuter
+        Dim altura = ymaxOuter - yminOuter
+        Dim margem = 1.0
+
+        Dim holes = pls.Where(Function(p) p IsNot outer).ToList()
+        Dim bestPt As Vector2
+        Dim alinhamento As TextAlignment
+        Dim rotacao As Double
+
+        If largura >= altura Then
+            bestPt = New Vector2((xminOuter + xmaxOuter) / 2, yminOuter + margem)
+            alinhamento = TextAlignment.BottomCenter
+            rotacao = 0
+            If holes.Any(Function(h) PontoDentro(h, bestPt)) Then
+                bestPt = New Vector2((xminOuter + xmaxOuter) / 2, ymaxOuter - margem)
+                alinhamento = TextAlignment.TopCenter
+                rotacao = 0
+                If holes.Any(Function(h) PontoDentro(h, bestPt)) Then
+                    Throw New Exception("Não foi possível posicionar o texto fora dos furos (horizontal).")
+                End If
+            End If
+        Else
+            bestPt = New Vector2(xmaxOuter - margem, (yminOuter + ymaxOuter) / 2)
+            alinhamento = TextAlignment.MiddleCenter
+            rotacao = 90
+            If holes.Any(Function(h) PontoDentro(h, bestPt)) Then
+                bestPt = New Vector2(xminOuter + margem, (yminOuter + ymaxOuter) / 2)
+                rotacao = 270
+                If holes.Any(Function(h) PontoDentro(h, bestPt)) Then
+                    Throw New Exception("Não foi possível posicionar o texto fora dos furos (vertical).")
+                End If
+            End If
+        End If
+
+        If Not PontoDentro(outer, bestPt) Then
+            Throw New Exception("Ponto de inserção do texto está fora do contorno da figura.")
+        End If
+
+        ' Apaga todos os textos antigos
+        Dim textosExistentes = doc.Entities.Texts.ToList()
+        For Each t In textosExistentes
+            doc.Entities.Remove(t)
+        Next
+
+        ' Verifica e cria estilo de texto
+        Dim estiloNome = "Arial"
+        Dim estiloExistente = doc.TextStyles.FirstOrDefault(Function(s) s.Name = estiloNome)
+        If estiloExistente Is Nothing Then
+            Dim fontesPath = Environment.GetFolderPath(Environment.SpecialFolder.Fonts)
+            Dim arialPath = Path.Combine(fontesPath, "arial.ttf")
+            estiloExistente = New TextStyle(estiloNome, arialPath)
+            doc.TextStyles.Add(estiloExistente)
+        End If
+
+        If estiloExistente Is Nothing Then
+            Throw New Exception("Estilo de texto 'Arial' não pôde ser criado.")
+        End If
+
+        ' Verifica e cria camada "Marking"
+        Dim layerMarking As Layer = doc.Layers.FirstOrDefault(Function(l) l.Name = "Marking")
+        If layerMarking Is Nothing Then
+            layerMarking = New Layer("Marking")
+            doc.Layers.Add(layerMarking)
+        End If
+
+        ' Validação do texto
+        If String.IsNullOrWhiteSpace(texto) Then
+            Throw New Exception("Texto a ser inserido está vazio.")
+        End If
+
+        ' Criação do texto
+        Dim entText = New Text(texto, bestPt, alturaTexto)
+        entText.Style = estiloExistente
+        entText.Alignment = alinhamento
+        entText.Layer = layerMarking
+        entText.Rotation = rotacao
+
+        ' Adiciona ao desenho
+        doc.Entities.Add(entText)
+    End Sub
+
+
+    Private Function PontoDentro(pl As Polyline2D, pt As Vector2) As Boolean
+        Dim pts = pl.Vertexes.Select(Function(v) New PointF(CSng(v.Position.X), CSng(v.Position.Y))).ToArray()
+        Dim inside = False
+        Dim j = pts.Length - 1
+        Dim x = CSng(pt.X)
+        Dim y = CSng(pt.Y)
+
+        For i = 0 To pts.Length - 1
+            If ((pts(i).Y > y) <> (pts(j).Y > y)) AndAlso
+               x < (pts(j).X - pts(i).X) * (y - pts(i).Y) / (pts(j).Y - pts(i).Y) + pts(i).X Then
+                inside = Not inside
+            End If
+            j = i
+        Next
+
+        Return inside
+    End Function
+
+    Private Sub lstArquivosDXF_SelectedIndexChanged(sender As Object, e As EventArgs) Handles lstArquivosDXF.SelectedIndexChanged
+        If lstArquivosDXF.SelectedItem IsNot Nothing Then
+            ExibirPreviewDxf(lstArquivosDXF.SelectedItem.ToString())
+        End If
+    End Sub
+
+    Private Sub ExibirPreviewDxf(caminhoArquivo As String)
+        Try
+            Dim doc = DxfDocument.Load(caminhoArquivo)
+            Dim bmp As New Bitmap(picPreview.Width, picPreview.Height)
+
+            Using g As Graphics = Graphics.FromImage(bmp)
+                g.SmoothingMode = Drawing2D.SmoothingMode.AntiAlias
+                g.Clear(Color.White)
+
+                ' Limites
+                Dim minX = Double.MaxValue, minY = Double.MaxValue
+                Dim maxX = Double.MinValue, maxY = Double.MinValue
+
+                ' Coleta limites
+                For Each ln As Line In doc.Entities.Lines
+                    minX = Math.Min(minX, Math.Min(ln.StartPoint.X, ln.EndPoint.X))
+                    maxX = Math.Max(maxX, Math.Max(ln.StartPoint.X, ln.EndPoint.X))
+                    minY = Math.Min(minY, Math.Min(ln.StartPoint.Y, ln.EndPoint.Y))
+                    maxY = Math.Max(maxY, Math.Max(ln.StartPoint.Y, ln.EndPoint.Y))
+                Next
+
+                For Each pl As Polyline2D In doc.Entities.Polylines2D
+                    For Each v In pl.Vertexes
+                        minX = Math.Min(minX, v.Position.X)
+                        maxX = Math.Max(maxX, v.Position.X)
+                        minY = Math.Min(minY, v.Position.Y)
+                        maxY = Math.Max(maxY, v.Position.Y)
+                    Next
+                Next
+
+                For Each c As Circle In doc.Entities.Circles
+                    minX = Math.Min(minX, c.Center.X - c.Radius)
+                    maxX = Math.Max(maxX, c.Center.X + c.Radius)
+                    minY = Math.Min(minY, c.Center.Y - c.Radius)
+                    maxY = Math.Max(maxY, c.Center.Y + c.Radius)
+                Next
+
+                Dim width = maxX - minX
+                Dim height = maxY - minY
+                If width = 0 OrElse height = 0 Then Exit Sub
+
+                Dim margin As Single = 20.0F
+                Dim scaleX = (picPreview.Width - 2 * margin) / CSng(width)
+                Dim scaleY = (picPreview.Height - 2 * margin) / CSng(height)
+                Dim scale = Math.Min(scaleX, scaleY)
+
+                ' Linhas
+                For Each ln As Line In doc.Entities.Lines
+                    Dim x1 = margin + CSng((ln.StartPoint.X - minX) * scale)
+                    Dim y1 = picPreview.Height - margin - CSng((ln.StartPoint.Y - minY) * scale)
+                    Dim x2 = margin + CSng((ln.EndPoint.X - minX) * scale)
+                    Dim y2 = picPreview.Height - margin - CSng((ln.EndPoint.Y - minY) * scale)
+                    g.DrawLine(Pens.Black, x1, y1, x2, y2)
+                Next
+
+                ' Polylines
+                For Each pl As Polyline2D In doc.Entities.Polylines2D
+                    For i = 0 To pl.Vertexes.Count - 2
+                        Dim v1 = pl.Vertexes(i).Position
+                        Dim v2 = pl.Vertexes(i + 1).Position
+                        Dim x1 = margin + CSng((v1.X - minX) * scale)
+                        Dim y1 = picPreview.Height - margin - CSng((v1.Y - minY) * scale)
+                        Dim x2 = margin + CSng((v2.X - minX) * scale)
+                        Dim y2 = picPreview.Height - margin - CSng((v2.Y - minY) * scale)
+                        g.DrawLine(Pens.Blue, x1, y1, x2, y2)
+                    Next
+
+                    If pl.IsClosed AndAlso pl.Vertexes.Count > 1 Then
+                        Dim v1 = pl.Vertexes.Last().Position
+                        Dim v2 = pl.Vertexes.First().Position
+                        Dim x1 = margin + CSng((v1.X - minX) * scale)
+                        Dim y1 = picPreview.Height - margin - CSng((v1.Y - minY) * scale)
+                        Dim x2 = margin + CSng((v2.X - minX) * scale)
+                        Dim y2 = picPreview.Height - margin - CSng((v2.Y - minY) * scale)
+                        g.DrawLine(Pens.Blue, x1, y1, x2, y2)
+                    End If
+                Next
+
+                ' Círculos
+                For Each c As Circle In doc.Entities.Circles
+                    Dim x = margin + CSng((c.Center.X - c.Radius - minX) * scale)
+                    Dim y = picPreview.Height - margin - CSng((c.Center.Y + c.Radius - minY) * scale)
+                    Dim diameter = CSng(c.Radius * 2 * scale)
+                    g.DrawEllipse(Pens.Red, x, y, diameter, diameter)
+                Next
+
+                ' Textos
+                For Each t As Text In doc.Entities.Texts
+                    Dim x = margin + CSng((t.Position.X - minX) * scale)
+                    Dim y = picPreview.Height - margin - CSng((t.Position.Y - minY) * scale)
+                    Dim fontSize As Single = Math.Max(1, CSng(t.Height * scale))
+
+                    Dim stringFormat As New StringFormat()
+                    Select Case t.Alignment
+                        Case TextAlignment.BottomCenter, TextAlignment.MiddleCenter, TextAlignment.TopCenter
+                            stringFormat.Alignment = StringAlignment.Center
+                        Case TextAlignment.BottomRight, TextAlignment.MiddleRight, TextAlignment.TopRight
+                            stringFormat.Alignment = StringAlignment.Far
+                        Case Else
+                            stringFormat.Alignment = StringAlignment.Near
+                    End Select
+
+                    Select Case t.Alignment
+                        Case TextAlignment.TopLeft, TextAlignment.TopCenter, TextAlignment.TopRight
+                            stringFormat.LineAlignment = StringAlignment.Near
+                        Case TextAlignment.MiddleLeft, TextAlignment.MiddleCenter, TextAlignment.MiddleRight
+                            stringFormat.LineAlignment = StringAlignment.Center
+                        Case Else
+                            stringFormat.LineAlignment = StringAlignment.Far
+                    End Select
+
+                    Using font As New Font("Arial", fontSize, FontStyle.Regular, GraphicsUnit.Pixel)
+                        g.TranslateTransform(x, y)
+                        g.RotateTransform(CSng(t.Rotation))
+                        g.DrawString(t.Value, font, Brushes.DarkGreen, New PointF(0, 0), stringFormat)
+                        g.ResetTransform()
+                    End Using
+                Next
+
+            End Using
+
+            picPreview.Image = bmp
+
+        Catch ex As Exception
+            MessageBox.Show("Erro ao carregar visualização: " & ex.Message)
+        End Try
+    End Sub
+
+End Class
+
+
+
+
